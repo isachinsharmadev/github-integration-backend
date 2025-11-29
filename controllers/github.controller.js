@@ -95,6 +95,7 @@ exports.getIntegrationStatus = async (req, res) => {
         connectedAt: integration.connectedAt,
         lastSyncedAt: integration.lastSyncedAt,
         avatarUrl: integration.avatarUrl,
+        provider: integration.provider,
       },
     });
   } catch (error) {

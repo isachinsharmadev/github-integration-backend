@@ -55,57 +55,222 @@ exports.getCollectionFields = async (req, res) => {
 exports.getCollectionData = async (req, res) => {
   try {
     const { name } = req.params;
-    const {
-      page = 1,
-      pageSize = 100,
-      sortField,
-      sortOrder = "asc",
-      search = "",
-      filters = "{}",
-    } = req.query;
+
+    // Get parameters from query or body (body takes precedence)
+    const page = req.body?.page || req.query?.page || 1;
+    const pageSize = req.body?.pageSize || req.query?.pageSize || 100;
+    const sortField = req.body?.sortField || req.query?.sortField;
+    const sortOrder = req.body?.sortOrder || req.query?.sortOrder || "asc";
+    const search = req.body?.search || req.query?.search || "";
+    const filters = req.body?.filters || {};
 
     console.log(
       `\n[DATA REQUEST] Collection: ${name}, Page: ${page}, PageSize: ${pageSize}`
     );
-    console.log("Query params:", { sortField, sortOrder, search, filters });
+    console.log("Request filters (from body):", filters);
+    console.log("Search term:", search);
 
     const collection = mongoose.connection.db.collection(name);
 
     // Build query
     let query = {};
 
-    // Apply filters
-    try {
-      const parsedFilters = JSON.parse(filters);
-      Object.keys(parsedFilters).forEach((key) => {
-        const value = parsedFilters[key];
-        if (value && value.trim() !== "") {
-          // Support nested fields
-          query[key] = { $regex: value, $options: "i" };
+    // Apply filters from request body
+    if (Object.keys(filters).length > 0) {
+      console.log("Applying column filters...");
+      const filterConditions = [];
+
+      Object.keys(filters).forEach((fieldName) => {
+        const filterObj = filters[fieldName];
+
+        // Handle simple string filter (just a value)
+        if (typeof filterObj === "string" && filterObj.trim() !== "") {
+          const filterStr = filterObj.trim();
+          console.log(`  Filter: ${fieldName} contains "${filterStr}"`);
+
+          // Use aggregation to safely convert any field type to string
+          filterConditions.push({
+            $expr: {
+              $regexMatch: {
+                input: {
+                  $convert: {
+                    to: "string",
+                    input: `$${fieldName}`,
+                    onError: "", // Return empty string if conversion fails
+                    onNull: "", // Return empty string if field is null
+                  },
+                },
+                regex: filterStr,
+                options: "i",
+              },
+            },
+          });
+        }
+        // Handle complex filter object from ag-Grid
+        else if (typeof filterObj === "object" && filterObj.filter) {
+          const filterType = filterObj.type || "contains";
+          const filterCondition = filterObj.filter;
+
+          if (!filterCondition || filterCondition.trim() === "") {
+            return; // Skip empty filters
+          }
+
+          const filterStr = filterCondition.trim();
+          console.log(`  Filter: ${fieldName} ${filterType} "${filterStr}"`);
+
+          let condition;
+          const convertField = {
+            $convert: {
+              to: "string",
+              input: `$${fieldName}`,
+              onError: "",
+              onNull: "",
+            },
+          };
+
+          if (filterType === "contains" || !filterType) {
+            condition = {
+              $expr: {
+                $regexMatch: {
+                  input: convertField,
+                  regex: filterStr,
+                  options: "i",
+                },
+              },
+            };
+          } else if (filterType === "equals") {
+            condition = {
+              $expr: {
+                $eq: [convertField, filterStr],
+              },
+            };
+          } else if (filterType === "startsWith") {
+            condition = {
+              $expr: {
+                $regexMatch: {
+                  input: convertField,
+                  regex: `^${filterStr}`,
+                  options: "i",
+                },
+              },
+            };
+          } else if (filterType === "endsWith") {
+            condition = {
+              $expr: {
+                $regexMatch: {
+                  input: convertField,
+                  regex: `${filterStr}$`,
+                  options: "i",
+                },
+              },
+            };
+          } else if (filterType === "notContains") {
+            condition = {
+              $expr: {
+                $not: {
+                  $regexMatch: {
+                    input: convertField,
+                    regex: filterStr,
+                    options: "i",
+                  },
+                },
+              },
+            };
+          } else if (filterType === "notEqual") {
+            condition = {
+              $expr: {
+                $ne: [convertField, filterStr],
+              },
+            };
+          } else {
+            // Default to contains
+            condition = {
+              $expr: {
+                $regexMatch: {
+                  input: convertField,
+                  regex: filterStr,
+                  options: "i",
+                },
+              },
+            };
+          }
+
+          if (condition) {
+            filterConditions.push(condition);
+          }
         }
       });
-    } catch (e) {
-      console.error("Filter parse error:", e);
+
+      // Combine all filter conditions with AND
+      if (filterConditions.length > 0) {
+        if (filterConditions.length === 1) {
+          query = filterConditions[0];
+        } else {
+          query = { $and: filterConditions };
+        }
+      }
+
+      console.log(
+        "Filters applied for fields:",
+        Object.keys(filters).join(", ")
+      );
     }
 
     // Apply global search across all fields
     if (search && search.trim() !== "") {
+      console.log("Applying global search:", search);
+      const searchValue = search.trim();
       const sampleDoc = await collection.findOne({});
       if (sampleDoc) {
         const fields = extractFields(sampleDoc);
         const searchConditions = fields
-          .filter((f) => !f.includes("_id")) // Skip ID fields
-          .map((field) => ({
-            [field]: { $regex: search, $options: "i" },
-          }));
+          .filter((f) => !f.includes("_id") && !f.includes("buffer")) // Skip ID and buffer fields
+          .map((field) => {
+            // Use $convert with onError to safely handle arrays and other non-convertible types
+            return {
+              $expr: {
+                $regexMatch: {
+                  input: {
+                    $convert: {
+                      to: "string",
+                      input: `$${field}`,
+                      onError: "", // Return empty string if conversion fails (e.g., arrays)
+                      onNull: "", // Return empty string if field is null
+                    },
+                  },
+                  regex: searchValue,
+                  options: "i",
+                },
+              },
+            };
+          });
 
         if (searchConditions.length > 0) {
-          query = { $and: [query, { $or: searchConditions }] };
+          const searchQuery = { $or: searchConditions };
+
+          // Combine with existing filters
+          if (Object.keys(query).length > 0) {
+            if (query.$and) {
+              query.$and.push(searchQuery);
+            } else if (query.$or) {
+              query = { $and: [query, searchQuery] };
+            } else {
+              query = { $and: [query, searchQuery] };
+            }
+          } else {
+            query = searchQuery;
+          }
+
+          console.log(
+            "Global search applied across",
+            searchConditions.length,
+            "fields"
+          );
         }
       }
     }
 
-    console.log("MongoDB query:", JSON.stringify(query, null, 2));
+    console.log("Final MongoDB query:", JSON.stringify(query, null, 2));
 
     // Build sort
     const sort = {};
@@ -119,12 +284,52 @@ exports.getCollectionData = async (req, res) => {
 
     console.log("Skip:", skip, "Limit:", limit);
 
+    // Debug: Check if query is empty or what it contains
+    if (Object.keys(query).length === 0) {
+      console.log("DEBUG: Empty query - will return all documents");
+    } else {
+      console.log("DEBUG: Query keys:", Object.keys(query));
+    }
+
+    // Test query without pagination first to see total count
+    const totalBeforePagination = await collection.countDocuments(query);
+    console.log(
+      "DEBUG: Total documents matching query:",
+      totalBeforePagination
+    );
+
+    // If no results but we have filters, let's check a sample document
+    if (totalBeforePagination === 0 && Object.keys(filters).length > 0) {
+      const sampleDoc = await collection.findOne({});
+      if (sampleDoc) {
+        console.log("DEBUG: Sample document structure:");
+        console.log(JSON.stringify(sampleDoc, null, 2).substring(0, 500));
+
+        // Check specific field
+        const fields = Object.keys(filters);
+        fields.forEach((fieldName) => {
+          const fieldValue = sampleDoc[fieldName];
+          console.log(
+            `DEBUG: Sample ${fieldName} value:`,
+            fieldValue,
+            "Type:",
+            typeof fieldValue
+          );
+        });
+      }
+    }
+
     const [data, total] = await Promise.all([
       collection.find(query).sort(sort).skip(skip).limit(limit).toArray(),
       collection.countDocuments(query),
     ]);
 
-    console.log("Results: Found", data.length, "documents, Total:", total);
+    console.log(
+      "Query execution - Found:",
+      data.length,
+      "documents out of total:",
+      total
+    );
 
     // Convert MongoDB documents to plain objects and serialize ObjectIds
     const serializedData = data.map((doc) => {
